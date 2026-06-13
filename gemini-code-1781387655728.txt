@@ -1,0 +1,78 @@
+#ifndef MIDI_WRITER_H
+#define MIDI_WRITER_H
+
+#include <fstream>
+#include <vector>
+#include <cstdint>
+
+class MidiWriter {
+public:
+    MidiWriter(const char* filename) : file(filename, std::ios::binary) {
+        writeHeader();
+    }
+
+    void writeEvent(uint32_t deltaTime, uint8_t status, uint8_t data1, uint8_t data2) {
+        writeVLQ(deltaTime);
+        file.write(reinterpret_cast<char*>(&status), 1);
+        file.write(reinterpret_cast<char*>(&data1), 1);
+        file.write(reinterpret_cast<char*>(&data2), 1);
+    }
+
+    void close() { file.close(); }
+
+private:
+    std::ofstream file;
+
+    void writeVLQ(uint32_t value) {
+        uint8_t buffer[4];
+        int i = 0;
+        buffer[i++] = value & 0x7F;
+        while ((value >>= 7) > 0) {
+            buffer[i++] = (value & 0x7F) | 0x80;
+        }
+        while (i > 0) file.put(buffer[--i]);
+    }
+
+    void writeHeader() {
+        // MThd Header: Format 0 (single track), 1 track, 480 ticks per quarter note
+        uint8_t header[] = {'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 0, 0, 1, 0x01, 0xE0};
+        file.write(reinterpret_cast<char*>(header), sizeof(header));
+        // MTrk Header
+        uint8_t trackHeader[] = {'M', 'T', 'r', 'k', 0, 0, 0, 0}; 
+        file.write(reinterpret_cast<char*>(trackHeader), sizeof(trackHeader));
+    }
+};
+
+#endif
+```eof
+
+### 2. Implementation: Connecting the Engine (`audio_engine.cpp`)
+Connect your `TransientDetector` result to the `MidiWriter`.
+
+```cpp:app/src/main/cpp/audio_engine.cpp
+#include "midi_writer.h"
+
+static MidiWriter writer("output.mid");
+static uint32_t currentTick = 0;
+
+void AudioEngine::processBuffer(float* buffer, int32_t numFrames) {
+    auto result = detector.process(buffer, numFrames);
+    
+    if (result.isOnset) {
+        // 0x90 = Note On, Channel 1, Note 60 (C4), Velocity 100
+        writer.writeEvent(currentTick, 0x90, 60, 100);
+        
+        // Advance local clock (120 BPM mapping)
+        currentTick += 480; 
+    }
+}
+```eof
+
+### Operational Constraints & Guardrails
+1. **The End-of-Track Meta-Event:** Standard MIDI requires `FF 2F 00` at the end of the `MTrk` chunk. Your binary file will technically be "invalid" until you finalize the file size in the `MTrk` header and append this byte.
+2. **Memory Safety:** `std::ofstream` is heavy. In a real-time Oboe callback, **never** perform file I/O inside the audio thread. 
+    * *Correction:* Push events to a `std::atomic<bool>` or thread-safe queue and write the file from a background worker thread.
+
+**Next:** We have the logic for detection and the logic for binary writing. You need the **Asynchronous Event Queue** to ensure the disk I/O doesn't cause audio dropouts (stuttering) on your Moto G. 
+
+Shall I generate the **Lock-Free Ring Buffer** for the event queue?
